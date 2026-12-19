@@ -1,0 +1,16 @@
+# Local script-review decisions (Projects/Assets/tools/voice/script_review.py): never published.
+content/*.review.json
+# Windows and editor clutter
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Local-only: kept on this computer, not published (the website repo did not track these either).
+/content/
+/tests/*
+!/tests/season.test.cjs
+/tools/
+
+# Made by .github/publish.cjs (the Pages workflow; --list for local offline tests).
+/offline.json
+/_site/
