@@ -110,9 +110,9 @@ The script is `content/voice-lines.json` (510 lines in 89 moments, each with a d
 
 ## Verification
 
-From the website root, run `node --test tests/robotfootball-season.test.cjs` and `node scripts/check-robotfootball-postseason.cjs`. The browser check uses an isolated disposable Chrome profile and working directory, verifies the 14–2 final-game handoff, all postseason rounds, saved-game recovery/resume, qualifying thresholds and championship presentation at tablet size. It also checks a fresh offline-library download followed by the game's first launch from the Hub card. Reports and screenshots are written under `artifacts/robotfootball-postseason`.
+From this repository's root, run `node --test tests/season.test.cjs`. From the root of the `NARBEHOUSE/bennyshub` repository, with this repository checked out beside it at `../GAMES/robot-football`, run `node scripts/check-robotfootball-postseason.cjs`. The browser check uses an isolated disposable Chrome profile and working directory, verifies the 14–2 final-game handoff, all postseason rounds, saved-game recovery/resume, qualifying thresholds and championship presentation at tablet size. It also checks a fresh offline-library download followed by the game's first launch from the Hub card. Reports and screenshots are written under `artifacts/robotfootball-postseason`.
 
-The website's normal release checks are `npm test`, `npm run build`, `npm run audit:release` and `npm run check:pages`. Build regenerates the offline inventory from the public files. Physical tablet switch comfort and hardware performance still require playtesting on that device.
+This repository's Pages workflow publishes the game with `.github/publish.cjs`, which writes the offline file list (`offline.json`) from the published files, and its tests workflow runs `tests/season.test.cjs`. The hub's own release checks (`npm test`, `npm run build`, `npm run audit:release` and `npm run check:pages`) run in the `bennyshub` repository. Physical tablet switch comfort and hardware performance still require playtesting on that device.
 
 ## Code and assets
 
