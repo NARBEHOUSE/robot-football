@@ -46,9 +46,9 @@
   // after every score, a punted free kick from the 20 after a safety, and a touchback
   // at the 25. The kickoff run-up is longer than a field goal's.
   const KICKOFF_SPOT = 35, SAFETY_KICK_SPOT = 20, KICKOFF_TOUCHBACK = 25, KICKOFF_APPROACH = 1.5;
-  // A kickoff with no charge (Easy throw) lands inside the visitors' 10 for a return,
-  // and only now and then carries into the end zone.
-  const EASY_KICKOFF_TOUCHBACK = .1;
+  // Ordinary visitor kickoffs and Easy throw share the automatic kick.
+  // Reaching the end zone offers a choice. Only taking a knee guarantees a touchback.
+  const AUTO_KICKOFF_END_ZONE = .1;
   // A punt that dies in the end zone comes out to the 20.
   const PUNT_TOUCHBACK = 20;
   // Rookie stays forgiving, but every defender takes a real pursuit angle and
@@ -814,6 +814,9 @@
       }
       const late = this.options.format === 'regulation' && s.quarter === 4 && !s.overtime && s.timeRemaining < 120;
       k.kind = !k.safety && late && s.awayScore < s.homeScore && s.homeScore - s.awayScore <= 16 ? 'onside' : 'deep';
+      // A near-full charge puts most kicks in the end zone. Leave ordinary
+      // visitor kicks uncharged so most catches start a playable return.
+      if (!k.safety && k.kind === 'deep') return this._kickoffKick();
       return this._kickoffKick(Math.min(1, .72 + this._rand() * .4) * CHARGE_ZONE[0]);
     }
     // The charge sets the distance: a full kick lands deep in the end zone.
@@ -823,7 +826,7 @@
       // Where it comes down, in yards from the receiving goal line.
       const land = onside ? teeY - (10.5 + this._rand() * 2)
         : k.safety ? teeY - (35 + 12 * strength + this._rand() * 6)
-        : !finite(power) ? (this._rand() < EASY_KICKOFF_TOUCHBACK ? -(4 + this._rand() * 4) : 3 + this._rand() * 7)
+        : !finite(power) ? (this._rand() < AUTO_KICKOFF_END_ZONE ? -(4 + this._rand() * 4) : 3 + this._rand() * 7)
         : clamp(teeY - (40 + 26 * strength + this._rand() * 8), -8, 60);
       const kicker = this._player(s.placeKick ? s.placeKick.kickerId : s.carrierId);
       const from = s.placeKick ? { x: s.placeKick.spot.x, y: s.ball.y, z: s.placeKick.spot.z } : { x: kicker.x, y: .9, z: kicker.z };
