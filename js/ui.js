@@ -22,9 +22,13 @@
   // player's own Advanced choices stay saved underneath. Gameplay reads effective(), never prefs.
   const BASIC = { difficulty: 'rookie', pace: 0.45, runControl: 'hold', crowd: true, aimSpeed: 0.24, kickGuide: true, kickoffs: true };
   const basic = () => prefs.mode !== 'advanced';
-  const effective = () => basic() ? { ...prefs, ...BASIC, reducedMotion: motionQuery.matches } : prefs;
+  function effective() {
+    return basic() ? { ...prefs, ...BASIC, reducedMotion: motionQuery.matches } : prefs;
+  }
   let sim, renderer, screen = 'main', returnScreen = 'main', items = [], focusIndex = 0, phaseSeen = '', epoch = 0;
   let scanClock = 0, lastTime = performance.now(), armed = -1, pointerSteer = 0, burstSteer = 0, burstTime = 0;
+  const STEER_SECONDS = .95;
+  let directionBraked = false, shotHint = '';
   let toastTimer, activeGame = false, menuHeading = '', inputLocks = new Set(), resultHeld = false;
   let aimDirection = 1, lastAimRegion = '', lastAimSpeech = 0, pointerAim = false;
   let season, seasonMatchId = null, gameMode = 'exhibition', seasonOutcome = null, homeTeam, awayTeam;
@@ -37,14 +41,24 @@
   // The charge is drawn as the throw's own line: it races out, slows right down when
   // it reaches the receiver (or the uprights), then runs on past him for an overthrow.
   const ZONE = FootballSim.CHARGE_ZONE, CHARGE_MAX = FootballSim.CHARGE_MAX;
+  const tapPower = () => !!window.NarbeSwitchInput?.tapEnabled?.();
+  const incremental = () => !!window.NarbeShot?.incremental();
+  const sweepKick = () => !incremental() && (auto() || tapPower());
+  const selectLabel = () => window.NarbeSwitchInput?.label?.('select') || 'Enter';
+  const chargePrompt = () => incremental() ? 'Choose Charge, adjust power in steps, then choose Throw or Kick.' :
+    'Press ' + selectLabel() + ' to charge. Press again when the tone plays.';
+  const chargeCycle = window.NarbeShot?.cycle();
+  let shot;
   function chargeFillTime(c) {
     const s = sim.s;
     return c.kind === 'kick' ? .8 + (100 - s.lineOfScrimmage + 17) * .012 : .9 + Math.max(0, s.targetInfo?.[c.target]?.yards || 0) * .02;
   }
-  function startCharge() {
+  function startCharge(source = 'switch') {
     const s = sim.s, kind = s.phase === 'aim' ? 'throw' : s.phase === 'kickaim' ? 'kick' : null, item = items[focusIndex];
     if (!kind || charge || kind === 'throw' && (!item || item.target === undefined)) return false;
-    charge = { kind, target: kind === 'throw' ? item.target : null, power: .15 };
+    charge = { kind, source, target: kind === 'throw' ? item.target : null, power: source === 'tap' ? 0 : .15 };
+    shot?.reset();
+    if (source === 'tap') chargeCycle?.reset();
     if (kind === 'throw') sim.selectTarget(charge.target);
     audio?.play('charge');
     return true;
@@ -55,13 +69,32 @@
     if (charge.kind === 'throw') sim.keepRead(charge.target);
     const before = charge.power;
     // Fast to the target, about four seconds across it (three for a kick), then quickly past it.
-    const rate = before < ZONE[0] ? (ZONE[0] - .15) / chargeFillTime(charge) : before <= ZONE[1] ? (ZONE[1] - ZONE[0]) / (charge.kind === 'kick' ? 3 : 4) : .35;
-    charge.power = Math.min(CHARGE_MAX, before + dt * rate);
-    if (before < ZONE[0] && charge.power >= ZONE[0]) audio?.play('ready');
+    const initial = charge.source === 'tap' ? 0 : .15;
+    const rate = before < ZONE[0] ? (ZONE[0] - initial) / chargeFillTime(charge) : before <= ZONE[1] ? (ZONE[1] - ZONE[0]) / (charge.kind === 'kick' ? 3 : 4) : .35;
+    if (charge.source === 'tap' && chargeCycle) {
+      if (shot.frozen()) return;
+      charge.power = chargeCycle.advance(before, CHARGE_MAX, dt * rate, dt);
+    } else charge.power = Math.min(CHARGE_MAX, before + dt * rate);
+    if (before < ZONE[0] && charge.power >= ZONE[0] || before > ZONE[1] && charge.power <= ZONE[1]) audio?.play('ready');
     if (before <= ZONE[1] && charge.power > ZONE[1] && charge.kind === 'throw') audio?.play('over');
-    if (charge.power >= CHARGE_MAX) releaseCharge();
+    if (charge.power >= CHARGE_MAX && charge.source !== 'tap') releaseCharge();
   }
-  function cancelCharge() { charge = null; }
+  function cancelCharge() { shot?.reset(); charge = null; }
+  function adjustShot(delta) {
+    if (charge) {
+      const wasReady = charge.power >= ZONE[0] && charge.power <= ZONE[1];
+      const percent = Math.max(0, Math.min(100, Math.round(charge.power / CHARGE_MAX * 100) + 5 * delta));
+      charge.power = CHARGE_MAX * (percent / 100);
+      const ready = charge.power >= ZONE[0] && charge.power <= ZONE[1];
+      if (ready && !wasReady) audio?.play('ready');
+      return percent + ' percent power' + (ready ? ', on target' : '');
+    }
+    const sign = renderer?.getSteerSign?.() ?? -1;
+    sim.setKickAim((Math.round(20 * sim.s.kickAim) + delta * sign) / 20);
+    const x = Math.round(100 * sim.s.kickAim * sign);
+    const ready = sim.s.playId !== 'punt' && Math.abs(sim.s.kickAim) <= (sim.s.kickWindow ?? .4);
+    return x === 0 ? 'Center' : Math.abs(x) + ' percent ' + (x < 0 ? 'left' : 'right') + (ready ? ', on target' : '');
+  }
   function releaseCharge() {
     if (!charge) return;
     const { kind, target, power } = charge; cancelCharge();
@@ -93,6 +126,15 @@
   const auto = () => !!scan?.getSettings().autoScan;
   const interval = () => scan?.getScanInterval() || 2000;
   const livePhase = () => ['run', 'defend'].includes(sim?.s.phase);
+  const liveSteering = () => screen === 'game' && livePhase() && effective().runControl === 'hold';
+  const scanLabel = () => window.NarbeSwitchInput?.label?.('scan') || 'Space';
+  const directionName = () => armed < 0 ? 'Left' : 'Right';
+  function steeringHelp() {
+    if (!tapPower()) return auto() ? 'Hold ' + selectLabel() + ' to steer. Release to swap direction.' :
+      'Hold ' + scanLabel() + ' for left or ' + selectLabel() + ' for right.';
+    return auto() ? 'Tap ' + selectLabel() + ' to move in the lit direction. Tap again to keep going. Wait to change sides.' :
+      'Tap ' + scanLabel() + ' to move left or ' + selectLabel() + ' to move right.';
+  }
   // Speech lets every scene breathe. Scanning and choices speak at once and clear
   // anything waiting; announcements queue behind the line being spoken; and a
   // scene change after an outcome waits until the speech has finished.
@@ -148,25 +190,57 @@
   function applyOptions() { const fx = effective(); sim.options.pace = fx.pace; sim.options.difficulty = fx.difficulty; sim.options.kickoffs = fx.kickoffs; }
   function saveMatch() { if (!activeGame || sim.options.practice || sim.s.phase === 'final') return; const data = sim.snapshot(); if (data) store(gameMode === 'season' ? SEASON_SAVE : SAVE, { version: 2, sim: data, mode: gameMode, seasonMatchId, homeTeamId: homeTeam.id, awayTeamId: awayTeam.id }); }
   function syncAudio() { if (!['main', 'game'].includes(screen) || document.hidden) audio?.pause(); else audio?.resume(); }
-  function clearHeld() { choice?.cancelInput(); cancelCharge(); tossHold = null; presses.clear(); inputLocks.clear(); pointerSteer = 0; pointerAim = false; }
-  function changeContext() { choice?.sync(null); cancelCharge(); autoKickAt = 0; epoch++; for (const key of presses.keys()) inputLocks.add(key); presses.clear(); scanClock = 0; pointerSteer = 0; pointerAim = false; burstTime = 0; $('pause-button').classList.remove('focused'); }
+  function clearSteering() {
+    pointerSteer = 0;
+    burstTime = 0;
+    directionBraked = false;
+    scanClock = 0;
+  }
+  function clearHeld() { choice?.cancelInput(); cancelCharge(); tossHold = null; presses.clear(); inputLocks.clear(); clearSteering(); pointerAim = false; }
+  function changeContext() { choice?.sync(null); cancelCharge(); autoKickAt = 0; epoch++; for (const key of presses.keys()) inputLocks.add(key); presses.clear(); clearSteering(); pointerAim = false; $('pause-button').classList.remove('focused'); }
+  function highlightShot(item, state = {}, value) {
+    const text = state.parked ? 'Parked' : item ? [item.label, value, state.braked ? 'Scan paused' : ''].filter(Boolean).join(' · ') : '';
+    if (!text && !shotHint) return;
+    shotHint = text;
+    $('pause-button').classList.toggle('focused', item?.id === 'pause');
+    if (screen === 'game' && ['aim','kickaim'].includes(sim?.s.phase)) updateHint();
+  }
   function updateHint() {
+    if (liveSteering()) {
+      const action = auto() ? '<span><kbd>' + escape(selectLabel()) + '</kbd> ' +
+        (tapPower() ? 'Steer in the lit direction' : 'Hold to steer · release to swap direction') + '</span>' :
+        '<span><kbd>' + escape(scanLabel()) + '</kbd> Steer left</span><span><kbd>' + escape(selectLabel()) + '</kbd> Steer right</span>';
+      $('controls-hint').innerHTML = action + '<b id="access-mode">' + (auto() ? 'ONE SWITCH' : 'TWO SWITCHES') + '</b>';
+      return;
+    }
+    if (screen === 'game' && tapPower() && (prefs.charge || !straightKick()) && ['aim','kickaim'].includes(sim?.s.phase)) {
+      const pass = sim.s.phase === 'aim';
+      const scanKey = escape(window.NarbeSwitchInput.label('scan'));
+      const scanHint = shotHint ? (auto() ? '' : '<span><kbd>' + scanKey + '</kbd> Next</span>') :
+        straightKick() || charge ? '' : !pass ? '<span>' + (incremental() ? 'Aim in steps' : 'Aim sweeps automatically') + '</span>'
+        : auto() ? '<span>Receivers scan automatically</span>' : '<span><kbd>' + scanKey + '</kbd> Next receiver</span>';
+      const action = shotHint ? escape(shotHint) : !prefs.charge ? (pass ? 'Choose' : 'Kick') : charge ? (pass ? 'Throw' : 'Kick') : incremental() ? 'Charge in steps' : 'Charge · press again at the tone';
+      $('controls-hint').innerHTML = scanHint + '<span><kbd>' + escape(selectLabel()) + '</kbd> ' + action + '</span><b id="access-mode">' + (auto() ? 'ONE SWITCH' : 'TWO SWITCHES') + '</b>';
+      return;
+    }
     if (screen === 'game' && (sim?.s.phase === 'tackle' || sim?.s.phase === 'result' && (sim.s.resultRevealRemaining > 0 || resultHeld))) { $('controls-hint').innerHTML = '<span>Watch the play finish</span>'; return; }
     if (screen === 'game' && tossHold) { $('controls-hint').innerHTML = '<span>Coin toss</span>'; return; }
     if (screen === 'game' && straightKick()) {
       const k = sim.s.kickoff;
-      $('controls-hint').innerHTML = (!prefs.charge ? '<span>The kick goes by itself</span>' : k?.kind === 'onside' ? '<span><kbd>ENTER</kbd> Kick</span>' : '<span><kbd>ENTER</kbd> Hold · let go when ' + (k ? 'the line reaches the goal line' : 'the tone plays') + '</span>') + '<b id="access-mode">' + (auto() ? 'ONE SWITCH' : 'TWO SWITCHES') + '</b>'; return;
+      $('controls-hint').innerHTML = (!prefs.charge ? '<span>The kick goes by itself</span>' : k?.kind === 'onside' ? '<span><kbd>' + escape(selectLabel()) + '</kbd> Kick</span>' : '<span><kbd>' + escape(selectLabel()) + '</kbd> Hold · let go when ' + (k ? 'the line reaches the goal line' : 'the tone plays') + '</span>') + '<b id="access-mode">' + (auto() ? 'ONE SWITCH' : 'TWO SWITCHES') + '</b>'; return;
     }
     if (screen === 'game' && sim?.s.phase === 'kickaim') {
-      $('controls-hint').innerHTML = (auto() ? '<span>Aim sweeps automatically</span>' : '<span><kbd>SPACE</kbd> Hold to aim · release to stop · press again to reverse</span>') + (prefs.charge ? '<span><kbd>ENTER</kbd> Hold · let go when the line reaches the uprights</span>' : '<span><kbd>ENTER</kbd> Kick</span>') + '<b id="access-mode">' + (auto() ? 'ONE SWITCH' : 'TWO SWITCHES') + '</b>'; return;
+      $('controls-hint').innerHTML = (auto() ? '<span>Aim sweeps automatically</span>' : '<span><kbd>' + escape(scanLabel()) + '</kbd> Hold to aim · release to stop · press again to reverse</span>') + (prefs.charge ? '<span><kbd>' + escape(selectLabel()) + '</kbd> Hold · let go when the line reaches the uprights</span>' : '<span><kbd>' + escape(selectLabel()) + '</kbd> Kick</span>') + '<b id="access-mode">' + (auto() ? 'ONE SWITCH' : 'TWO SWITCHES') + '</b>'; return;
     }
     if (screen === 'game' && sim?.s.phase === 'aim' && prefs.charge) {
-      $('controls-hint').innerHTML = '<span><kbd>SPACE</kbd> Next receiver</span><span><kbd>ENTER</kbd> Hold · let go when the line reaches him</span><b id="access-mode">' + (auto() ? 'ONE SWITCH' : 'TWO SWITCHES') + '</b>'; return;
+      $('controls-hint').innerHTML = '<span><kbd>' + escape(scanLabel()) + '</kbd> Next receiver</span><span><kbd>' + escape(selectLabel()) + '</kbd> Hold · let go when the line reaches him</span><b id="access-mode">' + (auto() ? 'ONE SWITCH' : 'TWO SWITCHES') + '</b>'; return;
     }
-    const running = screen === 'game' && livePhase() && effective().runControl === 'hold';
-    $('controls-hint').innerHTML = running
-      ? (auto() ? '<span><kbd>ENTER</kbd> Hold to steer · release to swap direction</span>' : '<span><kbd>SPACE</kbd> Steer left</span><span><kbd>ENTER</kbd> Steer right</span>') + '<b id="access-mode">' + (auto() ? 'ONE SWITCH' : 'TWO SWITCHES') + '</b>'
-      : '<span><kbd>SPACE</kbd> Next · hold to scan back</span><span><kbd>ENTER</kbd> Choose</span><b id="access-mode">' + (auto() ? 'AUTO SCAN · ONE SWITCH' : 'TWO SWITCHES') + '</b>';
+    if (tapPower()) {
+      const scanHint = auto() ? '' : '<span><kbd>' + escape(window.NarbeSwitchInput.label('scan')) + '</kbd> Next</span>';
+      $('controls-hint').innerHTML = scanHint + '<span><kbd>' + escape(selectLabel()) + '</kbd> Choose</span><b id="access-mode">' + (auto() ? 'AUTO SCAN · ONE SWITCH' : 'TWO SWITCHES') + '</b>';
+      return;
+    }
+    $('controls-hint').innerHTML = '<span><kbd>' + escape(scanLabel()) + '</kbd> Next' + (window.NarbeSwitchInput.hints().reverse ? ' · hold to scan back' : '') + '</span><span><kbd>' + escape(selectLabel()) + '</kbd> Choose</span><b id="access-mode">' + (auto() ? 'AUTO SCAN · ONE SWITCH' : 'TWO SWITCHES') + '</b>';
   }
   function routeIcon(id) {
     // Drawn as the field looks from behind your quarterback: the flood goes left, the sweep right.
@@ -389,7 +463,7 @@
       voice: { name: 'Voice', value: voiceName, action: () => { voice?.cycleVoice(); again('Voice'); } },
       difficulty: { name: 'Difficulty', value: prefs.difficulty === 'rookie' ? 'Rookie' : 'Pro', desc: 'Defender pressure and pass coverage', action: () => { prefs.difficulty = prefs.difficulty === 'rookie' ? 'pro' : 'rookie'; refresh('Difficulty'); } },
       pace: { name: 'Game speed', value: prefs.pace === 0.45 ? 'Relaxed' : prefs.pace === 0.7 ? 'Steady' : 'Full speed', action: () => { prefs.pace = [0.45, 0.7, 1][([0.45, 0.7, 1].indexOf(prefs.pace) + 1) % 3]; refresh('Game speed'); } },
-      runControl: { name: 'Run controls', value: prefs.runControl === 'hold' ? 'Hold to steer' : 'Choose direction', desc: 'Choose direction pauses between movement choices', action: () => { prefs.runControl = prefs.runControl === 'hold' ? 'scan' : 'hold'; refresh('Run controls'); } },
+      runControl: { name: 'Run controls', value: prefs.runControl === 'scan' ? 'Choose direction' : tapPower() ? 'Tap to steer' : 'Hold to steer', desc: 'Choose direction pauses between movement choices', action: () => { prefs.runControl = prefs.runControl === 'hold' ? 'scan' : 'hold'; refresh('Run controls'); } },
       motion: { name: 'Camera motion', value: prefs.reducedMotion ? 'Reduced' : 'Cinematic', action: () => { prefs.reducedMotion = !prefs.reducedMotion; refresh('Camera motion'); } },
       autoScan: { name: 'Auto scan', value: auto() ? 'On — One switch' : 'Off — Two switches', action: () => { scan?.toggleAutoScan(); again('Auto scan'); } },
       scanSpeed: { name: 'Scan speed', value: interval() / 1000 + ' seconds', action: () => { scan?.cycleScanSpeed(); again('Scan speed'); } },
@@ -399,8 +473,8 @@
       aimSpeed: { name: 'Kick aim speed', value: ({ 0.14: 'Slow', 0.24: 'Standard', 0.36: 'Quick', 0.55: 'Fast' })[prefs.aimSpeed], action: () => { prefs.aimSpeed = AIM_SPEEDS[(AIM_SPEEDS.indexOf(prefs.aimSpeed) + 1) % AIM_SPEEDS.length]; refresh('Kick aim speed'); } },
       largeText: { name: 'Large text', value: prefs.largeText ? 'On' : 'Off', desc: 'Bigger menus, scoreboard and field labels', action: () => { prefs.largeText = !prefs.largeText; refresh('Large text'); } },
       // Easy throw is the charge setting seen from the other side, as in Benny's Football.
-      easyThrow: { name: 'Easy throw', value: prefs.charge ? 'Off' : 'On', desc: prefs.charge ? 'Hold Enter to charge throws and kicks' : 'No charging. Pick a receiver and it throws', action: () => { prefs.charge = !prefs.charge; refresh('Easy throw'); } },
-      charge: { name: 'Charge throws and kicks', value: prefs.charge ? 'On' : 'Off', desc: 'Hold Enter and the line grows toward the target; let go when it reaches him and the tone plays', action: () => { prefs.charge = !prefs.charge; refresh('Charge throws and kicks'); } },
+      easyThrow: { name: 'Easy throw', value: prefs.charge ? 'Off' : 'On', desc: prefs.charge ? (tapPower() ? chargePrompt() : 'Hold ' + selectLabel() + ' to charge throws and kicks') : 'No charging. Pick a receiver and it throws', action: () => { prefs.charge = !prefs.charge; refresh('Easy throw'); } },
+      charge: { name: 'Charge throws and kicks', value: prefs.charge ? 'On' : 'Off', desc: tapPower() ? chargePrompt() : 'Hold ' + selectLabel() + ' and the line grows toward the target; let go when it reaches him and the tone plays', action: () => { prefs.charge = !prefs.charge; refresh('Charge throws and kicks'); } },
       kickGuide: { name: 'Kick guide', value: prefs.kickGuide ? 'On' : 'Off', desc: 'The uprights light up with a soft tone when the aim is on target', action: () => { prefs.kickGuide = !prefs.kickGuide; refresh('Kick guide'); } },
       kickoffs: { name: 'Kickoffs and coin toss', value: prefs.kickoffs ? 'On' : 'Off', desc: 'A coin toss, kickoffs after every score, and returns. Off: every drive starts at the 25', action: () => { prefs.kickoffs = !prefs.kickoffs; refresh('Kickoffs and coin toss'); } },
       // Changing mode applies at once, mid-game too, and keeps focus on this row.
@@ -417,24 +491,37 @@
   function help(from) {
     const inBasic = basic();
     const steps = [
-      ['01 / CALL IT', 'Choose a play from above the field. Each play says what it is for: a short, medium or long pass, an inside or outside run, or a kick. Space scans; Enter selects. Players line up before the snap. Hold Space to scan backwards. Auto Scan lets Enter do it all.'],
-      ['02 / MAKE THE PLAY', inBasic ? 'Scan the players on the field from behind your quarterback. Hold Enter on one and the line grows toward him; let go when it reaches him and the tone plays. With Easy throw on, just select him. Take as long as you need. For field goals, hold Space to aim, release to stop, and press again to reverse, then kick with Enter. With Auto Scan, the aim sweeps by itself. Punts go straight down the field.'
-        : 'Scan the players on the field from behind your quarterback. Select to throw. Take as long as you need. For kicks, hold Space to aim, release to stop, and press again to reverse. Enter kicks. With Auto Scan, the aim sweeps by itself.'],
-      ['03 / TAKE IT HOME', 'You get a protected moment before running starts. Hold Space for left, Enter for right. With one switch, hold Enter for the shown direction; release to swap sides. Forward running is automatic.'],
+      ['01 / CALL IT', 'Choose a play from above the field. ' + (auto() ? 'The highlight moves for you.' : scanLabel() + ' scans.') +
+        ' ' + selectLabel() + ' selects.' + (window.NarbeSwitchInput.hints().reverse ? ' Hold ' + scanLabel() + ' to scan backwards.' : '') + ' Players line up before the snap.'],
+      ['02 / MAKE THE PLAY', 'Scan the players on the field from behind your quarterback. Take as long as you need. ' +
+        (auto() ? 'For field goals, the aim sweeps automatically. ' : 'For field goals, hold ' + scanLabel() + ' to aim, release to stop and press again to reverse. ') +
+        (prefs.charge ? 'Hold ' + selectLabel() + ' to charge a throw or kick. Let go when the line reaches the target and the tone plays.' :
+          'Use ' + selectLabel() + ' to throw or kick.') + (inBasic ? ' Punts go straight down the field.' : '')],
+      ['03 / TAKE IT HOME', effective().runControl === 'scan' ?
+        'Choose left, straight ahead or right to run a short distance. Play waits for your next choice. Pause is always in the same list.' :
+        'You get a protected moment before running starts. ' + steeringHelp() + ' Forward running is automatic.'],
       ['04 / SCORE', 'A touchdown is worth six. Then choose: kick the extra point for one, or go for two with one run or pass from the 2-yard line. Field goals are worth three.'],
-      ['KICKOFFS', inBasic ? 'The game tosses the coin for you. Every half starts with a kickoff from the 35, and so does every drive after a score. Your kickoff goes straight down the field: hold Enter and let go when the tone plays, or with Easy throw on, it kicks by itself. Catch one in the end zone and choose: run it out, or take a knee for the 25.'
-        : 'A coin toss opens the game: call heads or tails, and the winner chooses to receive or defer. Every half starts with a kickoff from the 35, and so does every drive after a score. On your kickoff, hold Enter and the line grows down the field; let go when the tone plays. Catch one in the end zone and choose: run it out, or take a knee for the 25. Behind in the score? Try an onside kick. Settings can turn kickoffs off.'],
+      ['KICKOFFS', (inBasic ? 'The game tosses the coin for you.' : 'Call heads or tails. The winner chooses to receive or defer.') +
+        ' Every half starts with a kickoff, as does every drive after a score. ' +
+        (prefs.charge ? (tapPower() ? chargePrompt() : 'Hold ' + selectLabel() + ' and let go when the tone plays.') : 'Your kickoff goes by itself.') +
+        ' In your end zone, choose to run the ball out or take a knee for the 25.'],
       ['05 / BEAT THE PURSUIT', 'Defenders take angles and dive at your legs. Steer away from them. A tackle from behind is the easiest to break, and a tired robot slows down on a long run.'],
       ['06 / MAKE THE STOP', 'On defense, steer toward the ball carrier; your robot, marked YOU, tackles automatically when he reaches him. While you steer, he stays yours. Let go for two seconds and he plays by himself (AUTO). After three seconds, control moves to the robot nearest the ball. When the visitors punt or kick, choose to block it or set up a return. The view returns overhead after every play.'],
       ['YOUR SEASON', 'Choose your team and play sixteen games. Ten wins earn a playoff spot. A perfect season goes straight to the championship. Exhibition is a shorter, four-possession game. Season games use four quarters.'],
       ['YOUR PACE', inBasic ? 'To pause, choose Pause / settings in the playbook between plays. Practice has no dropped passes, and the visitors cannot score, but its defenders tackle for real: it is where you learn to dodge. Advanced mode in Settings adds more options.'
         : 'To pause, choose Pause / settings in the playbook between plays. Settings has slower speeds and “Choose direction” controls that wait between moves. Practice has no dropped passes, and the visitors cannot score, but its defenders tackle for real, and a throw let go too early or too late still misses.']
     ];
+    if (tapPower()) {
+      steps[1][1] = 'Scan the players to pick a receiver. ' + (incremental() ? 'Aim field goals left or right in steps. ' : 'For a field goal, the aim sweeps automatically. ') +
+        (prefs.charge ? chargePrompt() + ' A mouse or touch still works by holding and releasing.'
+          : 'Press ' + selectLabel() + ' once to throw or kick.');
+      steps[6][1] = 'On defense, steer toward the runner. Tackles are automatic. When the visitors kick, choose to block or return.';
+      steps[8][1] = steps[8][1].replace('let go too early or too late', 'made too early or too late');
+    }
     overlay('help', 'EVERY PLAY IS YOURS', 'One or two switches. Real decisions. Your pace.', [
-      { name: 'Read instructions aloud', action: () => speaking(inBasic ? 'Choose plays from above the field. Space scans. Enter selects. Hold Space to scan backwards. Players line up before the snap. Passing zooms behind your quarterback. Scan the players on the field, then hold Enter on one. The line grows toward him. Let go when it reaches him and the tone plays. With Easy throw on, just select him. There is no time limit. For a field goal, hold Space to aim, release to stop, press again to reverse, then kick with Enter. With Auto Scan, the aim sweeps automatically. Punts and kickoffs go straight down the field. After a catch, you get a protected moment before running starts. Hold Space to steer left, or Enter to steer right. In one switch mode, hold Enter to steer in the shown direction, then release to swap direction. On defense, steer toward the runner. Tackles happen automatically when you reach him. While you steer, you keep your robot. Let go for two seconds and he plays by himself. After three seconds, control moves to the robot nearest the ball. When the visitors punt or kick, choose to block it or set up a return. To pause, choose Pause / settings in the playbook between plays. A touchdown is worth six points. Then kick the extra point for one more, or go for two with one play from the 2-yard line. The game tosses the coin for you, and every half and every score starts with a kickoff. If you catch a kick in your end zone, choose to run it out or take a knee. Defenders take angles and dive at the runner, so run away from them to break tackles. Season mode has sixteen games and playoffs. Exhibition has four possessions each. Advanced mode in Settings adds more options.'
-        : 'Choose plays from above the field. Space scans. Enter selects. Hold Space to scan backwards. Players line up before the snap. Passing zooms behind your quarterback. Scan the players on the field, then select to throw. There is no time limit. For a kick, hold Space to aim, release to stop, press again to reverse. Enter kicks. With Auto Scan, the aim sweeps automatically. After a catch, you get a protected moment before running starts. Hold Space to steer left, or Enter to steer right. In one switch mode, hold Enter to steer in the shown direction, then release to swap direction. On defense, steer toward the runner. Tackles happen automatically when you reach him. While you steer, you keep your robot. Let go for two seconds and he plays by himself. After three seconds, control moves to the robot nearest the ball. When the visitors punt or kick, choose to block it or set up a return. To pause, choose Pause / settings in the playbook between plays. In Settings, choose direction controls to run without holding a switch. A touchdown is worth six points. Then kick the extra point for one more, or go for two with one play from the 2-yard line. A coin toss opens the game, and every half and every score starts with a kickoff. On your kickoff, hold Enter and let go when the tone plays. If you catch a kick in your end zone, choose to run it out or take a knee. Defenders take angles and dive at the runner, so run away from them to break tackles. Season mode has sixteen games and playoffs. Exhibition has four possessions each.') },
+      { name: 'Read instructions aloud', action: () => speaking(steps.map(([,text]) => text).join(' ')) },
       { name: 'Back', action: () => from === 'pause' ? pauseMenu() : mainMenu() }
-    ], { content: steps.map(([title, text]) => '<div class="help-step"><b>' + title + '</b><p>' + text + '</p></div>').join('') });
+    ], { content: steps.map(([title, text]) => '<div class="help-step"><b>' + title + '</b><p>' + escape(text) + '</p></div>').join('') });
   }
   // Basic tosses the coin for you. The result holds the field until it has been heard, then the kickoff follows.
   function autoToss() {
@@ -482,13 +569,13 @@
     list.forEach((item, i) => {
       item.element.classList.add('field-choice'); item.element.dataset.playerId = sim.s.targets[i];
       // With charging on, a mouse or finger holds on a receiver the same way a held Enter does.
-      item.element.addEventListener('pointerdown', e => { if (!prefs.charge || screen !== 'game' || sim.s.phase !== 'aim' || charge) return; e.preventDefault(); audio?.unlock(); try { item.element.setPointerCapture(e.pointerId); } catch (_) {} setFocus(i, false); startCharge(); });
-      item.element.addEventListener('pointerup', () => { if (charge?.kind === 'throw') releaseCharge(); });
-      item.element.addEventListener('pointercancel', () => { if (charge?.kind === 'throw') cancelCharge(); });
+      item.element.addEventListener('pointerdown', e => { if (!prefs.charge || screen !== 'game' || sim.s.phase !== 'aim' || charge) return; e.preventDefault(); audio?.unlock(); try { item.element.setPointerCapture(e.pointerId); } catch (_) {} setFocus(i, false); startCharge('pointer'); });
+      item.element.addEventListener('pointerup', () => { if (charge?.kind === 'throw' && charge.source === 'pointer') releaseCharge(); });
+      item.element.addEventListener('pointercancel', () => { if (charge?.kind === 'throw' && charge.source === 'pointer') cancelCharge(); });
     });
     items.push({ name: 'Pause', element: $('pause-button'), action: pause });
     $('pause-button').hidden = false; updateHint();
-    const chargeTip = prefs.charge && !hinted.throwCharge ? (hinted.throwCharge = true, ' Hold Enter on a receiver and the line grows toward him. Let go when it reaches him and the tone plays.') : '';
+    const chargeTip = prefs.charge && !hinted.throwCharge ? (hinted.throwCharge = true, tapPower() ? ' ' + chargePrompt() : ' Hold ' + selectLabel() + ' on a receiver and the line grows toward him. Let go when it reaches him and the tone plays.') : '';
     speaking('Choose your receiver.' + chargeTip, true);
   }
   function renderPhase() {
@@ -515,7 +602,7 @@
       const k = s.kickoff, spot = !k ? 'Punt from your ' + Math.round(s.lineOfScrimmage) : k.safety ? 'Free kick from your 20' : k.kind === 'onside' ? 'Onside kick' : 'Kickoff from your 35';
       if (!k) sim.setKickAim(0);
       if (!prefs.charge) autoKickAt = performance.now() + 1200;
-      speaking(sentences(spot, !prefs.charge ? '' : k?.kind === 'onside' ? 'Press Enter to kick.' : 'Hold Enter and the line grows down the field. Let go when the tone plays' + (k ? ' for a deep kick.' : '.')), true);
+      speaking(sentences(spot, !prefs.charge ? '' : tapPower() ? chargePrompt() : k?.kind === 'onside' ? 'Press ' + selectLabel() + ' to kick.' : 'Hold ' + selectLabel() + ' and the line grows down the field. Let go when the tone plays' + (k ? ' for a deep kick.' : '.')), true);
     } else if (s.phase === 'returnchoice') {
       // Running it out comes first, so a stray press never gives up a return.
       actionPanel('Caught in the end zone', 'Run it out, or take a knee for a touchback at your 25.', [
@@ -525,15 +612,24 @@
       ]);
     } else if (s.phase === 'kickaim') {
       $('aim-button').hidden = false;
+      $('aim-button').querySelector('span').textContent = sweepKick() ? 'Reverse aim' : 'Hold to aim';
       // The aim starts at a far post. Auto sweep heads for the centre; in two-switch play the first Space press does.
       const towardCentre = -Math.sign(s.kickAim) * (renderer.getSteerSign?.() ?? -1) || 1;
-      items = []; aimDirection = auto() ? towardCentre : -towardCentre; lastAimRegion = ''; guideOn = null; $('overlay').hidden = true; $('action-panel').hidden = true; $('steer-panel').hidden = true; $('kick-readout').hidden = false; $('kick-controls').hidden = false;
+      items = []; aimDirection = sweepKick() ? towardCentre : -towardCentre; lastAimRegion = ''; guideOn = null; $('overlay').hidden = true; $('action-panel').hidden = true; $('steer-panel').hidden = true; $('kick-readout').hidden = false; $('kick-controls').hidden = false;
       const kickDistance = Math.round(100 - s.lineOfScrimmage + 17);
-      const kickKey = prefs.charge ? 'Hold Enter and the line grows toward the uprights. Let go when the tone plays.' : 'Enter kicks.';
-      speaking(sentences(s.playId === 'punt' ? 'Punt from your ' + Math.round(s.lineOfScrimmage) + '. Aim your punt' : (s.playId === 'extrapoint' ? 'Extra point from ' : 'Field goal try from ') + kickDistance + ' yards. Sweep the aim between the uprights' + (effective().kickGuide ? '; they light up when you are on target' : ''), auto() ? 'The aim sweeps automatically. ' + kickKey : 'Hold Space to aim. Release to stop. Press Space again to reverse. ' + kickKey), true);
+      const kickKey = prefs.charge ? (tapPower() ? chargePrompt() : 'Hold ' + selectLabel() + ' and the line grows toward the uprights. Let go when the tone plays.') : selectLabel() + ' kicks.';
+      const aimHint = incremental() ? 'Choose Aim left or Aim right to move one step.' :
+        sweepKick() ? 'The aim sweeps automatically.' : 'Hold ' + scanLabel() + ' to aim. Release to stop. Press ' + scanLabel() + ' again to reverse.';
+      speaking(sentences(s.playId === 'punt' ? 'Punt from your ' + Math.round(s.lineOfScrimmage) + '. Aim your punt' : (s.playId === 'extrapoint' ? 'Extra point from ' : 'Field goal try from ') + kickDistance + ' yards. Aim between the uprights.' + (effective().kickGuide ? ' They light up when you are on target.' : ''), aimHint + ' ' + kickKey), true);
     } else if (livePhase()) {
       if (effective().runControl === 'scan') runChoices();
-      else { items = []; $('overlay').hidden = true; $('action-panel').hidden = true; $('steer-panel').hidden = false; if (!hinted[s.phase]) { hinted[s.phase] = true; speaking((s.phase === 'defend' ? 'Your defender plays by himself. Press a switch to steer. Tackles are automatic.' : 'Your robot runs by himself. Press a switch to steer.') + (auto() ? ' Hold Enter to steer ' + (armed < 0 ? 'left.' : 'right.') + ' Release to swap sides.' : ''), true); } }
+      else {
+        items = []; $('overlay').hidden = true; $('action-panel').hidden = true; $('steer-panel').hidden = false;
+        if (!hinted[s.phase]) {
+          hinted[s.phase] = true;
+          speaking((s.phase === 'defend' ? 'Tackles are automatic. ' : 'Your robot runs forward. ') + steeringHelp(), true);
+        } else if (auto() && tapPower()) speaking(directionName());
+      }
     } else if (s.phase === 'result') {
       saveMatch(); const result = s.result || {};
       if (resultHeld) { items = []; $('overlay').hidden = true; $('action-panel').hidden = true; $('steer-panel').hidden = true; }
@@ -586,7 +682,47 @@
   function runChoices() { actionPanel(sim.s.phase === 'defend' ? 'Track the runner' : 'Find the open field', 'The action waits. Choose where to move next.', [
     { name: 'Move left', action: () => startBurst(-1) }, { name: 'Straight ahead', action: () => startBurst(0) }, { name: 'Move right', action: () => startBurst(1) }, { name: 'Pause', action: pause }
   ]); }
-  function startBurst(direction) { burstSteer = direction; burstTime = 0.95; items = []; $('action-panel').hidden = true; changeContext(); burstTime = 0.95; }
+  function startBurst(direction) {
+    items = []; $('action-panel').hidden = true; changeContext();
+    burstSteer = direction; burstTime = STEER_SECONDS;
+  }
+
+  // One accepted switch action gives the same steering time as a direction
+  // choice, while keeping the run live between taps. Allow an early tap
+  // during a catch or handoff to take effect as soon as steering is possible.
+  function tapSteer(code) {
+    if (pointerSteer) return;
+    if (auto() && code === 'Space') {
+      if (scan.getSettings().spaceBrake) directionBraked = !directionBraked;
+      else armed *= -1;
+      speaking(directionBraked ? directionName() + ' held' : directionName());
+      return;
+    }
+    burstSteer = auto() ? armed : code === 'Space' ? -1 : 1;
+    burstTime = STEER_SECONDS;
+  }
+  function steering() {
+    if (!liveSteering()) return 0;
+    if (pointerSteer) return pointerSteer;
+    if (tapPower()) return burstTime > 0 ? burstSteer : 0;
+    if (auto()) return presses.has('Enter') ? armed : presses.has('Space') ? -1 : 0;
+    return (presses.has('Enter') ? 1 : 0) - (presses.has('Space') ? 1 : 0);
+  }
+  function stepPlay(dt, steer, fx) {
+    const sign = renderer.getSteerSign?.() ?? -1;
+    if (livePhase() && fx.runControl === 'scan') {
+      if (sim.s.controlGrace > 0) sim.step(dt, 0);
+      else if (burstTime > 0) {
+        sim.step(dt, burstSteer * sign, true);
+        burstTime -= dt;
+        if (burstTime <= 0 && livePhase()) runChoices();
+      }
+      return;
+    }
+    const manual = liveSteering() && !tapPower() && (presses.has('Space') || presses.has('Enter'));
+    if (burstTime > 0 && !sim.s.controlGrace) burstTime = Math.max(0, burstTime - dt);
+    sim.step(dt, steer * sign, steer !== 0 || manual);
+  }
   function handleEvent(event) {
     const type = { result: 'whistle', score: 'touchdown', convert: 'powerup', broken: 'break', conversion: 'powerup', toss: 'select', final: event.state.homeScore >= event.state.awayScore ? 'win' : 'lose' }[event.type] || event.type;
     audio?.play(type);
@@ -616,6 +752,45 @@
     if (!['snap', 'result', 'ready', 'prepare', 'catch', 'touchdown'].includes(event.type)) toast(event.type === 'broken' ? 'BROKEN TACKLE!' : event.text, event.type === 'broken' ? (ours ? 'good' : 'alert') : '');
   }
   function keyName(e) { return e.code === 'Space' ? 'Space' : ['Enter', 'NumpadEnter'].includes(e.code) ? 'Enter' : null; }
+  // The Hub delivers one action per accepted press or release. Choices and
+  // pointer gestures stay with the game.
+  if (window.NarbeSwitchInput?.desktop) {
+    const pilot = window.NarbeGameTap = {
+      active:() => tapPower() && screen === 'game' && !broadcastHold &&
+        (liveSteering() || ['aim','kickaim'].includes(sim?.s.phase)),
+      identity:() => [epoch, sim.s.phase, focusIndex, charge?.source].join(':')
+    };
+    shot = window.NarbeShot?.create({
+      active: () => pilot.active() && (charge ? charge.source === 'tap' : sim.s.phase === 'kickaim' && (prefs.charge || !straightKick())),
+      label: () => charge ? (charge.kind === 'throw' ? 'Throw' : 'Kick') : prefs.charge ? 'Charge' : 'Kick',
+      pause, speak: text => speaking(text, true),
+      directions: () => charge ? ['Less power', 'More power'] : straightKick() ? null : ['Aim left', 'Aim right'],
+      adjust: adjustShot, highlight: highlightShot
+    });
+    window.addEventListener('narbe-tap-action', ({detail}) => {
+      if (!pilot.active(detail.code)) return;
+      audio?.unlock();
+      scanClock = 0;
+      if (liveSteering()) return tapSteer(detail.code);
+      if (detail.code === 'Space') {
+        if (sim.s.phase === 'aim' && !charge) advance(1);
+        return;
+      }
+      if (charge) {
+        if (charge.source === 'tap') releaseCharge();
+        return;
+      }
+      if (sim.s.phase === 'aim' && (!prefs.charge || items[focusIndex]?.target === undefined)) {
+        activate(); // Includes the scannable Pause button and the silent blank.
+      } else if (!prefs.charge) {
+        sim.kick(); phaseSeen = ''; renderPhase();
+      } else if (startCharge('tap')) updateHint();
+    });
+    window.addEventListener('narbe-input-cancelled', () => {
+      if (liveSteering()) clearSteering();
+      if (charge?.source === 'tap') { cancelCharge(); updateHint(); }
+    }, true);
+  }
   window.addEventListener('keydown', e => {
     const key = keyName(e); if (!key) return; e.preventDefault(); if (e.repeat || presses.has(key) || inputLocks.has(key)) return;
     audio?.unlock(); if (broadcastHold && screen === 'game') { inputLocks.add(key); endBroadcastHold(true); return; } presses.set(key, { start: performance.now(), epoch, screen, phase: sim?.s.phase, reverse: false, nextReverse: 3000 }); scanClock = 0;
@@ -629,7 +804,8 @@
     if(press?.brake){choice?.brakeRelease();return;}
     if(choice?.active)choice.setInputHeld(presses.size>0);
     if (!press || press.epoch !== epoch) return;
-    if (press.charging) { releaseCharge(); return; }
+    if (press.charging) { if (charge?.source === 'switch') releaseCharge(); return; }
+    if (charge?.source === 'tap') return;
     if (screen === 'game' && sim.s.phase === 'kickaim') { if (key === 'Enter') { sim.kick(); phaseSeen = ''; renderPhase(); } return; }
     if (screen === 'game' && livePhase() && effective().runControl === 'hold') { if (key === 'Enter' && auto()) { armed *= -1; speaking(armed < 0 ? 'Left armed' : 'Right armed'); } return; }
     if (key === 'Space') { if (!press.reverse) advance(1); } else activate();
@@ -640,11 +816,11 @@
   for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) $('aim-button').addEventListener(event, () => { pointerAim = false; });
   $('kick-button').addEventListener('click', () => { if (screen === 'game' && sim.s.phase === 'kickaim' && !prefs.charge) { audio?.unlock(); sim.kick(); phaseSeen = ''; renderPhase(); } });
   // With charging on, a mouse or finger held on Kick charges it the same way a held Enter does.
-  $('kick-button').addEventListener('pointerdown', e => { if (screen !== 'game' || sim.s.phase !== 'kickaim' || !prefs.charge || charge) return; e.preventDefault(); audio?.unlock(); try { $('kick-button').setPointerCapture(e.pointerId); } catch (_) {} startCharge(); });
-  $('kick-button').addEventListener('pointerup', () => { if (charge?.kind === 'kick') releaseCharge(); });
-  $('kick-button').addEventListener('pointercancel', () => { if (charge?.kind === 'kick') cancelCharge(); });
+  $('kick-button').addEventListener('pointerdown', e => { if (screen !== 'game' || sim.s.phase !== 'kickaim' || !prefs.charge || charge) return; e.preventDefault(); audio?.unlock(); try { $('kick-button').setPointerCapture(e.pointerId); } catch (_) {} startCharge('pointer'); });
+  $('kick-button').addEventListener('pointerup', () => { if (charge?.kind === 'kick' && charge.source === 'pointer') releaseCharge(); });
+  $('kick-button').addEventListener('pointercancel', () => { if (charge?.kind === 'kick' && charge.source === 'pointer') cancelCharge(); });
   [['steer-left', -1], ['steer-right', 1]].forEach(([id, direction]) => {
-    const el = $(id); el.addEventListener('pointerdown', e => { if (screen !== 'game' || !livePhase()) return; e.preventDefault(); audio?.unlock(); el.setPointerCapture?.(e.pointerId); pointerSteer = direction; });
+    const el = $(id); el.addEventListener('pointerdown', e => { if (!liveSteering()) return; e.preventDefault(); audio?.unlock(); el.setPointerCapture?.(e.pointerId); burstTime = 0; pointerSteer = direction; });
     for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) el.addEventListener(event, () => { pointerSteer = 0; });
   });
   function loseFocus() { clearHeld(); if (activeGame && screen === 'game' && sim.s.phase !== 'final') pause(); audio?.pause(); }
@@ -652,6 +828,18 @@
   window.addEventListener('pagehide', () => { saveMatch(); audio?.dispose(); });
   scan?.subscribe(() => { const selectedName=items[focusIndex]?.name || '';scanClock = 0; clearHeld();if(screen==='settings')settings(returnScreen,selectedName);else updateHint(); });
   function updateInput(dt, now) {
+    if (charge?.source === 'tap' || tapPower() && !window.NarbeSwitchInput.isNeutral()) return; // Keep the selected receiver fixed.
+    if (tapPower() && liveSteering()) {
+      if (auto() && !directionBraked && !pointerSteer && !document.hidden && !broadcastHold) {
+        scanClock += dt * 1000;
+        if (scanClock >= interval()) {
+          scanClock %= interval();
+          armed *= -1;
+          speaking(directionName());
+        }
+      }
+      return;
+    }
     const space = presses.get('Space');
     if (space && !space.brake && items.length && now - space.start >= space.nextReverse) { space.reverse = true; space.nextReverse += interval(); advance(-1); }
     if (!choice?.active && auto() && items.length && !presses.size && !document.hidden) { scanClock += dt * 1000; if (scanClock >= interval()) { scanClock %= interval(); advance(1); } }
@@ -670,13 +858,7 @@
     if (s.toss) labels.playcall = ['TACTICAL UPLINK', 'COIN TOSS']; else if (s.kickoff) { labels.playcall = ['SPECIAL TEAMS', 'KICKOFF']; labels.run = ['RETURN CAM', 'RUN IT BACK']; labels.defend = ['COVERAGE MODE', 'TACKLE THE RETURNER']; }
     if (s.kickReturn) { labels.run = ['RETURN CAM', 'RUN IT BACK']; labels.defend = ['PURSUIT MODE', 'TACKLE THE RETURNER']; }
     const label = tossHold ? ['TACTICAL UPLINK', 'COIN TOSS'] : labels[s.phase] || labels.playcall; $('camera-label').textContent = label[0]; $('phase-label').textContent = label[1];
-    if (livePhase() && fx.runControl === 'hold') {
-      const one = auto(); $('steer-left').classList.toggle('armed', one && armed === -1); $('steer-right').classList.toggle('armed', one && armed === 1);
-      $('steer-left').querySelector('span').textContent = one ? 'LEFT' + (armed === -1 ? ' · ARMED' : '') : 'SPACE · LEFT';
-      $('steer-right').querySelector('span').textContent = one ? 'RIGHT' + (armed === 1 ? ' · ARMED' : '') : 'ENTER · RIGHT';
-      $('run-title').textContent = s.phase === 'defend' ? 'CLOSE THE GAP' : 'TAKE IT HOME';
-      $('run-detail').textContent = one ? 'Hold Enter to steer ' + (armed < 0 ? 'left' : 'right') + '. Release to swap.' : s.phase === 'defend' ? (s.autoPlay ? 'Auto defense is playing. Press a switch to take control.' : 'You are steering. Reach the runner to tackle.') : s.autoPlay ? 'Auto run: your robot finds open grass. Press a switch to steer.' : 'You are steering. Forward running is automatic.';
-    }
+    if (liveSteering()) updateSteeringHud();
     if (s.phase === 'aim' && screen === 'game') {
       const placed = [];
       const targets = items.filter(item => item.target !== undefined).sort((a, b) => Number(b.target === s.selectedTarget) - Number(a.target === s.selectedTarget));
@@ -717,7 +899,7 @@
     if (screen === 'game' && straightKick()) {
       $('kick-arrow').textContent = '↑'; $('kick-status').textContent = s.kickoff?.kind === 'onside' ? 'ONSIDE KICK' : charge ? 'CHARGING' : s.kickoff ? 'KICKOFF' : 'PUNT'; $('kick-readout').classList.remove('on-target');
     } else if (s.phase === 'kickaim' && screen === 'game') {
-      const moving = (auto() || presses.has('Space') || pointerAim) && !presses.has('Enter'), onTarget = fx.kickGuide && s.playId !== 'punt' && Math.abs(s.kickAim) <= (s.kickWindow ?? .4);
+      const moving = !charge && (sweepKick() || presses.has('Space') || pointerAim) && !presses.has('Enter'), onTarget = fx.kickGuide && s.playId !== 'punt' && Math.abs(s.kickAim) <= (s.kickWindow ?? .4);
       $('kick-arrow').textContent = onTarget ? '◎' : moving ? aimDirection < 0 ? '←' : '→' : '•';
       $('kick-status').textContent = onTarget ? 'ON TARGET' : moving ? 'AIMING ' + (aimDirection < 0 ? 'LEFT' : 'RIGHT') : 'AIM SET';
       $('kick-readout').classList.toggle('on-target', onTarget);
@@ -728,7 +910,9 @@
     $('ready-cue').hidden = !ready;
     if (screen === 'game' && tossHold) { $('toast').classList.remove('on'); banner(tossHold.title, tossHold.detail, tossHold.won ? 'good' : 'neutral'); }
     else if (outcome || s.phase === 'tackle') { $('toast').classList.remove('on'); banner(outcome ? s.result?.title || 'PLAY COMPLETE' : 'IMPACT!', outcome ? s.result?.detail || 'The next play will be ready in a moment' : 'Playing through the whistle', outcome ? resultTone(s) : 'neutral'); }
-    else if (ready) { $('toast').classList.remove('on'); banner(s.phase === 'presnap' ? (s.countdown > 1.5 ? 'GET SET' : 'READY') : s.phase === 'defend' ? 'YOUR DEFENDER' : 'YOUR BALL', s.phase === 'presnap' ? (s.kickoff ? (s.kickoff.team === 'home' ? 'Line up the kickoff' : 'The visitors kick off to you') : s.conversion === 'kick' && s.possession === 'away' ? 'The visitors line up the extra point' : 'Robots are lining up') : fx.runControl === 'scan' ? 'Choose your direction when ready' : auto() ? 'Hold Enter to steer ' + (armed < 0 ? 'left' : 'right') : 'Space left · Enter right', 'neutral'); }
+    else if (ready) { $('toast').classList.remove('on'); banner(s.phase === 'presnap' ? (s.countdown > 1.5 ? 'GET SET' : 'READY') : s.phase === 'defend' ? 'YOUR DEFENDER' : 'YOUR BALL', s.phase === 'presnap' ? (s.kickoff ? (s.kickoff.team === 'home' ? 'Line up the kickoff' : 'The visitors kick off to you') : s.conversion === 'kick' && s.possession === 'away' ? 'The visitors line up the extra point' : 'Robots are lining up') : fx.runControl === 'scan' ? 'Choose your direction when ready' :
+        auto() ? (tapPower() ? 'Tap ' : 'Hold ') + selectLabel() + ' to steer ' + directionName().toLowerCase() :
+          scanLabel() + ' left · ' + selectLabel() + ' right', 'neutral'); }
     const carrier = livePhase() && s.controlGrace === 0 && s.players.find(p => p.id === s.carrierId);
     $('gain-readout').hidden = !carrier || screen !== 'game';
     if (carrier) {
@@ -746,15 +930,23 @@
     if (key === cueKey) return;
     cueKey = key; cue.className = 'tone-' + tone; void cue.offsetWidth; cue.classList.add('pop');
   }
+  function updateSteeringHud() {
+    const one = auto(), s = sim.s;
+    $('steer-left').classList.toggle('armed', one && armed === -1);
+    $('steer-right').classList.toggle('armed', one && armed === 1);
+    $('steer-left').querySelector('span').textContent = one ? 'LEFT' + (armed === -1 ? ' · ARMED' : '') : scanLabel().toUpperCase() + ' · LEFT';
+    $('steer-right').querySelector('span').textContent = one ? 'RIGHT' + (armed === 1 ? ' · ARMED' : '') : selectLabel().toUpperCase() + ' · RIGHT';
+    $('run-title').textContent = s.phase === 'defend' ? 'CLOSE THE GAP' : 'TAKE IT HOME';
+    $('run-detail').textContent = directionBraked ? directionName() + ' held. ' + scanLabel() + ' resumes scanning.' :
+      one && tapPower() ? 'Tap ' + selectLabel() + ' to go ' + directionName().toLowerCase() + '. Wait to change sides.' :
+      one || tapPower() ? steeringHelp() : s.autoPlay ? 'Press a switch to steer.' :
+      s.phase === 'defend' ? 'Reach the runner to tackle.' : 'Forward running is automatic.';
+  }
   function frame(now) {
     hubGraphics.frame(now);
     const dt = Math.min(0.05, Math.max(0, (now - lastTime) / 1000)); lastTime = now;
     updateInput(dt, now); const fx = effective();
-    let steer = pointerSteer;
-    if (screen === 'game' && livePhase() && fx.runControl === 'hold') {
-      if (auto()) steer ||= presses.has('Enter') ? armed : presses.has('Space') ? -1 : 0;
-      else steer ||= (presses.has('Enter') ? 1 : 0) - (presses.has('Space') ? 1 : 0);
-    }
+    const steer = steering();
     $('steer-left').classList.toggle('active', steer < 0); $('steer-right').classList.toggle('active', steer > 0);
     flushSpeech(now);
     if (broadcastHold && !broadcastHoldSpoke && bc?.talking()) { broadcastHoldSpoke = true; broadcastHold = now + broadcastHoldCap; }
@@ -764,9 +956,9 @@
     if (tossHold && activeGame && screen === 'game' && !document.hidden && now >= tossHold.until && sceneReady(now)) { tossHold = null; phaseSeen = ''; renderPhase(); }
     if (activeGame && screen === 'game' && !document.hidden && !tossHold) {
       if (autoKickAt && straightKick() && !presses.size && !charge && (now >= autoKickAt && !speechBusy(now) || now >= autoKickAt + 6000)) { autoKickAt = 0; sim.kick(); phaseSeen = ''; renderPhase(); }
-      if (sim.s.phase === 'kickaim' && !straightKick() && !presses.has('Enter') && !charge && (auto() || presses.has('Space') || pointerAim)) {
+      if (sim.s.phase === 'kickaim' && !straightKick() && !presses.has('Enter') && !charge && ((sweepKick() && !shot?.frozen()) || presses.has('Space') || pointerAim)) {
         const next = sim.s.kickAim + aimDirection * (renderer.getSteerSign?.() ?? -1) * fx.aimSpeed * dt;
-        sim.setKickAim(next); if (auto() && Math.abs(next) >= 1) aimDirection *= -1;
+        sim.setKickAim(next); if (sweepKick() && Math.abs(next) >= 1) aimDirection *= -1;
         const visual = sim.s.kickAim * (renderer.getSteerSign?.() ?? -1), region = Math.abs(visual) < 0.14 ? 'Center' : visual < 0 ? 'Left' : 'Right';
         const placeKick = sim.s.playId !== 'punt', onTarget = placeKick && Math.abs(sim.s.kickAim) <= (sim.s.kickWindow ?? .4);
         if (fx.kickGuide && placeKick) {
@@ -780,8 +972,7 @@
         } else if (region !== lastAimRegion && now - lastAimSpeech > 1500) { speaking(region === 'Center' ? 'Aim center, safest.' : 'Aim ' + region.toLowerCase() + '.'); lastAimRegion = region; lastAimSpeech = now; }
       }
       stepCharge(dt);
-      if (livePhase() && fx.runControl === 'scan') { if (sim.s.controlGrace > 0) sim.step(dt, 0); else if (burstTime > 0) { sim.step(dt, burstSteer * (renderer.getSteerSign?.() ?? -1), true); burstTime -= dt; if (burstTime <= 0 && livePhase()) runChoices(); } }
-      else sim.step(dt, steer * (renderer.getSteerSign?.() ?? -1), steer !== 0 || (screen === 'game' && livePhase() && fx.runControl === 'hold' && (presses.has('Space') || presses.has('Enter'))));
+      stepPlay(dt, steer, fx);
       if (sim.s.phase !== phaseSeen || resultHeld && !(sim.s.resultRevealRemaining > 0) && sceneReady(now)) renderPhase();
     }
     renderer.render(sim.s, document.hidden || (activeGame && screen !== 'game') ? 0 : dt, { reducedMotion: fx.reducedMotion, menu: !activeGame, menuOpen: !$('overlay').hidden && $('overlay').classList.contains('compact'), targetShown: items[focusIndex]?.target !== undefined, kickGuide: fx.kickGuide, charge, chargeZone: ZONE, chargeMax: CHARGE_MAX, homeTeam, awayTeam, matchTheme });

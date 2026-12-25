@@ -6,6 +6,14 @@ Every play begins overhead with a scanned playbook. After selection, both teams 
 
 Completed plays stay on the field long enough to see the tackle and outcome, with a colour-coded banner: gold for scores, green for good news, red for trouble. Speech lets every scene breathe. The outcome stays on screen until its speech has finished, plus a short pause (never more than nine seconds), before the next menu. Play-by-play lines queue behind the one being spoken instead of cutting it off, and lines the next screen repeats are skipped. Scanning and selections always speak at once. The overhead playbook then returns by itself with the last play shown at the top, so a play costs one selection instead of two. The next play still waits for your selection.
 
+## Hub switch controls
+
+Use **Scan** (Space by default) to move the highlight and **Select** (Enter) to choose. With **Auto Scan**, the highlight moves for you. In [Hub Settings](https://narbehouse.github.io/bennyshub/), you can change the buttons and choose whether a tap acts on press or on release. With **On Press** or hold shortcuts off, each tap acts once. To turn off Auto Scan in a game, select the same setting again to confirm.
+
+With tap controls, Scan gives a short burst left and Select gives a short burst right. With Auto Scan, Select steers in the lit direction. Repeat to keep going that way or wait for the other side. For a charged throw or kick, use Select to start charging and again to release. Power starts at zero, rises to full, waits there for a second, then falls to zero and repeats. For smaller adjustments, turn on step-by-step aiming and charging in the Hub.
+
+The Space, Enter and hold instructions below describe the default buttons with **On Release** and hold shortcuts enabled. Use your assigned Scan and Select buttons in their place.
+
 ## Basic and Advanced
 
 **Game mode** in Settings picks **Basic**, the default for a new player, or **Advanced**. Basic is built like Benny's Football: few settings and fewer small decisions, so a game is mostly calling plays and making them. Advanced is the full game with every option.
